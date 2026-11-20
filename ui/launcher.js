@@ -8,6 +8,7 @@ let refreshing = false;
 let stream;
 let pollTimer;
 let launchPending = false;
+let cleanupPending = false;
 let activeTarget = 'hub';
 let activeTargetName = 'Antigravity';
 let clientRunningState = false;
@@ -41,7 +42,7 @@ function updateProxyUi(enabled) {
   const hostRow = element('proxyHostRow');
   const portRow = element('proxyPortRow');
   const badge = element('patchStatusBadge');
-  const busyOrRunning = ['preparing', 'launching', 'running'].includes(phase);
+  const busyOrRunning = ['preparing', 'launching', 'running', 'cleaning'].includes(phase);
   if (hostRow) hostRow.classList.toggle('disabled', !enabled);
   if (portRow) portRow.classList.toggle('disabled', !enabled);
   document.querySelectorAll('[data-host]').forEach(control => {
@@ -67,10 +68,11 @@ function updateProxyUi(enabled) {
 function renderPhase(next, targetName = activeTargetName) {
   phase = next;
   document.body.dataset.uiState = next;
-  const busy = ['preparing', 'launching'].includes(next);
+  const busy = ['preparing', 'launching', 'cleaning'].includes(next);
   const locked = busy || next === 'running';
   const button = element('launchBtn');
-  button.disabled = locked;
+  button.disabled = busy;
+  button.title = next === 'running' ? '点击处理已有进程' : '';
   button.classList.toggle('busy', busy);
   if (element('proxyToggle')) element('proxyToggle').disabled = locked;
   document.querySelectorAll('[data-target]').forEach(control => { control.disabled = locked; });
@@ -96,6 +98,7 @@ function renderPhase(next, targetName = activeTargetName) {
   element('launchText').textContent = {
     preparing: proxyEnabled ? '正在准备代理环境…' : '正在准备启动环境…',
     launching: `正在启动 ${targetName}…`,
+    cleaning: '正在清理并重新启动…',
     running: `${targetName} 运行中`,
     error: '启动失败，点击重试'
   }[next] || `启动 ${targetName}`;
@@ -227,7 +230,8 @@ function persistSettings() {
 }
 
 async function launch() {
-  if (['preparing', 'launching', 'running'].includes(phase)) return;
+  if (phase === 'running') { showProcessModal(); return; }
+  if (['preparing', 'launching', 'cleaning'].includes(phase) || cleanupPending) return;
   const currentObj = currentTargets[activeTarget] || {};
   if (!currentObj.exists) {
     pathModalDismissed = false;
@@ -245,10 +249,46 @@ async function launch() {
   } catch (error) {
     renderPhase('error');
     report(error);
-    pathModalDismissed = false;
-    showPathModal(true, `无法启动 ${activeTargetName}`, error.message || '请检查或重新指定可执行文件路径。');
+    if (error.code === 'PROCESS_CONFLICT') showProcessModal();
+    else if (error.code === 'TARGET_NOT_FOUND') {
+      pathModalDismissed = false;
+      showPathModal(true, `无法启动 ${activeTargetName}`, error.message);
+    }
   }
   finally { launchPending = false; }
+}
+
+function showProcessModal() {
+  showPathModal(false);
+  element('processModalTitle').textContent = `检测到已有 ${activeTargetName} 进程`;
+  element('processError').textContent = '';
+  element('processModal').style.display = 'flex';
+  element('processCancelBtn').focus();
+}
+function dismissProcessModal() {
+  if (!cleanupPending) element('processModal').style.display = 'none';
+}
+async function cleanProcesses() {
+  if (cleanupPending) return;
+  cleanupPending = true;
+  element('processCleanBtn').disabled = true;
+  element('processCancelBtn').disabled = true;
+  element('processError').textContent = '正在清理，请稍候…';
+  renderPhase('cleaning');
+  try {
+    await settingsQueue;
+    await api.cleanAndLaunch();
+    element('processModal').style.display = 'none';
+    renderPhase('running');
+  } catch (error) {
+    report(error);
+    element('processError').textContent = error.message;
+    renderPhase('error');
+  } finally {
+    cleanupPending = false;
+    element('processCleanBtn').disabled = false;
+    element('processCancelBtn').disabled = false;
+  }
 }
 
 async function checkUpdate() {
@@ -378,6 +418,8 @@ async function resetDefaultPath() {
 }
 
 const actions = {
+  'dismiss-process': dismissProcessModal,
+  'clean-process': cleanProcesses,
   launch,
   hide: () => api.hide(),
   'toggle-theme': toggleTheme,
@@ -427,11 +469,14 @@ function dismissPathModal() {
 for (const id of ['modalCloseBtn', 'modalCancelBtn']) {
   element(id)?.addEventListener('click', dismissPathModal);
 }
+element('processModal')?.addEventListener('click', event => {
+  if (event.target === element('processModal')) dismissProcessModal();
+});
 element('pathModal')?.addEventListener('click', event => {
   if (event.target === element('pathModal')) dismissPathModal();
 });
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape') dismissPathModal();
+  if (event.key === 'Escape') { dismissPathModal(); dismissProcessModal(); }
 });
 
 element('browseExeBtn')?.addEventListener('click', browseTargetExe);
