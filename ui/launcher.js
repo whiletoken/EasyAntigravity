@@ -8,6 +8,7 @@ let refreshing = false;
 let stream;
 let pollTimer;
 let launchPending = false;
+let cleanupPending = false;
 let activeTarget = 'hub';
 let activeTargetName = 'Antigravity';
 let clientRunningState = false;
@@ -41,7 +42,7 @@ function updateProxyUi(enabled) {
   const hostRow = element('proxyHostRow');
   const portRow = element('proxyPortRow');
   const badge = element('patchStatusBadge');
-  const busyOrRunning = ['preparing', 'launching', 'running'].includes(phase);
+  const busyOrRunning = ['preparing', 'launching', 'running', 'cleaning'].includes(phase);
   if (hostRow) hostRow.classList.toggle('disabled', !enabled);
   if (portRow) portRow.classList.toggle('disabled', !enabled);
   document.querySelectorAll('[data-host]').forEach(control => {
@@ -67,13 +68,15 @@ function updateProxyUi(enabled) {
 function renderPhase(next, targetName = activeTargetName) {
   phase = next;
   document.body.dataset.uiState = next;
-  const busy = ['preparing', 'launching'].includes(next);
+  const busy = ['preparing', 'launching', 'cleaning'].includes(next);
   const locked = busy || next === 'running';
   const button = element('launchBtn');
-  button.disabled = locked;
+  button.disabled = busy;
+  button.title = next === 'running' ? '点击处理已有进程' : '';
   button.classList.toggle('busy', busy);
   if (element('proxyToggle')) element('proxyToggle').disabled = locked;
   document.querySelectorAll('[data-target]').forEach(control => { control.disabled = locked; });
+  if (element('editPathBtn')) element('editPathBtn').disabled = locked;
   const proxyEnabled = element('proxyToggle') ? element('proxyToggle').checked : true;
   document.querySelectorAll('[data-host]').forEach(control => { control.disabled = locked || !proxyEnabled; });
   document.querySelectorAll('[data-port]').forEach(control => { control.disabled = locked || !proxyEnabled; });
@@ -81,7 +84,7 @@ function renderPhase(next, targetName = activeTargetName) {
   if (element('proxyPortInput')) element('proxyPortInput').disabled = locked || !proxyEnabled;
 
   const currentObj = currentTargets[activeTarget] || {};
-  const isMissing = !currentObj.exists && next === 'idle';
+  const isMissing = !currentObj.exists && (next === 'idle' || next === 'error');
 
   if (isMissing) {
     element('launchIcon').textContent = '⚠️';
@@ -96,6 +99,7 @@ function renderPhase(next, targetName = activeTargetName) {
   element('launchText').textContent = {
     preparing: proxyEnabled ? '正在准备代理环境…' : '正在准备启动环境…',
     launching: `正在启动 ${targetName}…`,
+    cleaning: '正在清理并重新启动…',
     running: `${targetName} 运行中`,
     error: '启动失败，点击重试'
   }[next] || `启动 ${targetName}`;
@@ -125,8 +129,15 @@ function showPathModal(visible, customTitle, customDesc) {
     const errorTip = element('pathEditTip');
     const activeObj = currentTargets[activeTarget] || {};
 
-    if (titleEl) titleEl.textContent = customTitle || `未找到 ${activeTargetName}`;
-    if (descEl) descEl.textContent = customDesc || `未在默认路径检测到 ${activeTargetName}。如安装在非 C 盘，请点击“浏览”指定 .exe 文件路径：`;
+    const defaultTitle = activeObj.isCustom && !activeObj.exists
+      ? `当前 ${activeTargetName} 路径无效`
+      : `未找到 ${activeTargetName}`;
+    const defaultDesc = activeObj.isCustom && !activeObj.exists
+      ? `已保存的自定义路径不存在或不是有效的 .exe 可执行文件。请重新指定，或点击“恢复默认”：`
+      : `未在默认路径检测到 ${activeTargetName}。如安装在非 C 盘，请点击“浏览”指定 .exe 文件路径：`;
+
+    if (titleEl) titleEl.textContent = customTitle || defaultTitle;
+    if (descEl) descEl.textContent = customDesc || defaultDesc;
     if (input) {
       input.value = activeObj.appExe || '';
       input.focus();
@@ -143,15 +154,20 @@ function renderTargetsUi(targets, currentActive) {
   element('targetHubBtn')?.classList.toggle('active', currentActive === 'hub');
   element('targetIdeBtn')?.classList.toggle('active', currentActive === 'ide');
 
+  const dotState = target => !target.exists ? 'missing' : (target.isCustom ? 'custom' : 'ready');
+  const dotTitle = target => !target.exists
+    ? (target.isCustom ? '自定义路径无效，请点击“路径”修改或恢复默认' : '未在默认路径检测到，点击配置')
+    : (target.isCustom ? '已配置自定义路径' : '已就绪 (默认路径)');
+
   const hubDot = element('hubDot');
   if (hubDot) {
-    hubDot.className = 'pill-dot ' + (hubTarget.isCustom ? 'custom' : (hubTarget.exists ? 'ready' : 'missing'));
-    hubDot.title = hubTarget.exists ? (hubTarget.isCustom ? '已配置自定义路径' : '已就绪 (默认路径)') : '未在默认路径检测到，点击配置';
+    hubDot.className = 'pill-dot ' + dotState(hubTarget);
+    hubDot.title = dotTitle(hubTarget);
   }
   const ideDot = element('ideDot');
   if (ideDot) {
-    ideDot.className = 'pill-dot ' + (ideTarget.isCustom ? 'custom' : (ideTarget.exists ? 'ready' : 'missing'));
-    ideDot.title = ideTarget.exists ? (ideTarget.isCustom ? '已配置自定义路径' : '已就绪 (默认路径)') : '未在默认路径检测到，点击配置';
+    ideDot.className = 'pill-dot ' + dotState(ideTarget);
+    ideDot.title = dotTitle(ideTarget);
   }
 
   const activeObj = currentActive === 'ide' ? ideTarget : hubTarget;
@@ -186,9 +202,14 @@ function renderStatus(status) {
   if (status.clientRunning !== undefined) {
     clientRunningState = Boolean(status.clientRunning);
     const badge = element('clientStatusBadge');
-    badge.className = status.clientRunning ? 'status-capsule active' : 'status-capsule';
+    const hasCdpError = Boolean(status.clientRunning && !status.cdpSockets && status.cdpError && status.cdpError !== '等待 AG 页面');
+    badge.className = !status.clientRunning
+      ? 'status-capsule'
+      : hasCdpError
+        ? 'status-capsule error'
+        : 'status-capsule active';
     badge.querySelector('span').textContent = status.clientRunning
-      ? status.cdpSockets ? '增强已连接' : '运行中'
+      ? (status.cdpSockets ? '增强已连接' : hasCdpError ? '增强异常' : '运行中')
       : '未运行';
     badge.title = status.cdpError || (status.clientRunning ? `${activeTargetName} 正在运行` : `${activeTargetName} 未运行`);
     renderPhase(status.phase || phase, activeTargetName);
@@ -227,7 +248,8 @@ function persistSettings() {
 }
 
 async function launch() {
-  if (['preparing', 'launching', 'running'].includes(phase)) return;
+  if (phase === 'running') { showProcessModal(); return; }
+  if (['preparing', 'launching', 'cleaning'].includes(phase) || cleanupPending) return;
   const currentObj = currentTargets[activeTarget] || {};
   if (!currentObj.exists) {
     pathModalDismissed = false;
@@ -245,10 +267,46 @@ async function launch() {
   } catch (error) {
     renderPhase('error');
     report(error);
-    pathModalDismissed = false;
-    showPathModal(true, `无法启动 ${activeTargetName}`, error.message || '请检查或重新指定可执行文件路径。');
+    if (error.code === 'PROCESS_CONFLICT') showProcessModal();
+    else if (error.code === 'TARGET_NOT_FOUND') {
+      pathModalDismissed = false;
+      showPathModal(true, `无法启动 ${activeTargetName}`, error.message);
+    }
   }
   finally { launchPending = false; }
+}
+
+function showProcessModal() {
+  showPathModal(false);
+  element('processModalTitle').textContent = `检测到已有 ${activeTargetName} 进程`;
+  element('processError').textContent = '';
+  element('processModal').style.display = 'flex';
+  element('processCancelBtn').focus();
+}
+function dismissProcessModal() {
+  if (!cleanupPending) element('processModal').style.display = 'none';
+}
+async function cleanProcesses() {
+  if (cleanupPending) return;
+  cleanupPending = true;
+  element('processCleanBtn').disabled = true;
+  element('processCancelBtn').disabled = true;
+  element('processError').textContent = '正在清理，请稍候…';
+  renderPhase('cleaning');
+  try {
+    await settingsQueue;
+    await api.cleanAndLaunch();
+    element('processModal').style.display = 'none';
+    renderPhase('running');
+  } catch (error) {
+    report(error);
+    element('processError').textContent = error.message;
+    renderPhase('error');
+  } finally {
+    cleanupPending = false;
+    element('processCleanBtn').disabled = false;
+    element('processCancelBtn').disabled = false;
+  }
 }
 
 async function checkUpdate() {
@@ -378,6 +436,19 @@ async function resetDefaultPath() {
 }
 
 const actions = {
+  'dismiss-process': dismissProcessModal,
+  'clean-process': cleanProcesses,
+  'edit-path': () => {
+    pathModalDismissed = false;
+    const activeObj = currentTargets[activeTarget] || {};
+    const title = !activeObj.exists
+      ? (activeObj.isCustom ? `当前 ${activeTargetName} 路径无效` : `未找到 ${activeTargetName}`)
+      : `配置 ${activeTargetName} 路径`;
+    const desc = !activeObj.exists && activeObj.isCustom
+      ? '已保存的自定义路径不存在或不是有效的 .exe 可执行文件。请重新指定，或点击“恢复默认”：'
+      : `可手动指定 ${activeTargetName} 的 .exe 可执行文件路径，或恢复自动检测：`;
+    showPathModal(true, title, desc);
+  },
   launch,
   hide: () => api.hide(),
   'toggle-theme': toggleTheme,
@@ -427,11 +498,14 @@ function dismissPathModal() {
 for (const id of ['modalCloseBtn', 'modalCancelBtn']) {
   element(id)?.addEventListener('click', dismissPathModal);
 }
+element('processModal')?.addEventListener('click', event => {
+  if (event.target === element('processModal')) dismissProcessModal();
+});
 element('pathModal')?.addEventListener('click', event => {
   if (event.target === element('pathModal')) dismissPathModal();
 });
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape') dismissPathModal();
+  if (event.key === 'Escape') { dismissPathModal(); dismissProcessModal(); }
 });
 
 element('browseExeBtn')?.addEventListener('click', browseTargetExe);

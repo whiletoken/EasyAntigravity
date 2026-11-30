@@ -13,6 +13,8 @@ const { createHost } = require('./host');
 const { createApi } = require('./api');
 const { LanguageService } = require('../adapters/desktop/language-service');
 const { ContextMonitor } = require('../features/context-monitor');
+const { ConversationDbContext } = require('../features/conversation-db-context');
+const { TranscriptContext } = require('../features/transcript-context');
 
 function createApplication({ rootDir, dataDir, native = false, testMode = false, fetchBytes, onClose = () => {} }) {
   fs.mkdirSync(dataDir, { recursive: true });
@@ -21,9 +23,13 @@ function createApplication({ rootDir, dataDir, native = false, testMode = false,
   const desktop = createDesktopAdapter(testMode);
   let dictionary = loadDictionary(rootDir, dataDir);
   const host = createHost({ native, testMode, events });
-  const contextMonitor = new ContextMonitor(new LanguageService({ profile: desktop.profile }));
+  const contextMonitor = new ContextMonitor(
+    new LanguageService({ profile: desktop.profile }),
+    { transcriptFallback: new ConversationDbContext({ fallback: new TranscriptContext() }) }
+  );
   let session;
   let lastStatus = '';
+  let lastCdpError = '';
   const cdp = new CdpHub({
     profile: desktop.profile,
     source: (binding, target) => rendererSource(dictionary, settings.get(), binding, target),
@@ -34,6 +40,12 @@ function createApplication({ rootDir, dataDir, native = false, testMode = false,
       const key = JSON.stringify([status.cdpSockets, status.cdpTargets, status.cdpError]);
       if (key === lastStatus) return;
       lastStatus = key;
+      if (status.cdpError && status.cdpError !== '等待 AG 页面' && status.cdpError !== lastCdpError) {
+        lastCdpError = status.cdpError;
+        events.log('SYSTEM', status.cdpError, 'tag-alert');
+      } else if (!status.cdpError || status.cdpSockets > 0) {
+        lastCdpError = '';
+      }
       events.publish({ status: status.cdpSockets ? '增强功能已连接' : '等待连接', ...session.snapshot(), ...status });
     }
   });
@@ -41,6 +53,7 @@ function createApplication({ rootDir, dataDir, native = false, testMode = false,
     contextMonitor.client.profile = target.profile;
     contextMonitor.client.target = target.id;
     contextMonitor.client.parentPid = pid;
+    cdp.pinnedPort = Boolean(pid);
     contextMonitor.reset();
   } });
   const updater = new Updater({

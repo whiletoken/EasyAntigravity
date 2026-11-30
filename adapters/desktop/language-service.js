@@ -16,25 +16,38 @@ async function readLogTail(file) {
 }
 
 // Only explicitly allowed read RPCs. No raw service data is returned to a renderer.
+function redactedTokenError() {
+  return Object.assign(new Error('AG 2.34+ 已隐藏命令行令牌'), { code: 'CSRF_TOKEN_REDACTED' });
+}
+
 class LanguageService {
   constructor({ profile, target = 'hub', parentPid, processes = discoverProcesses, readLog = readLogTail, transport = http.request } = {}) {
     Object.assign(this, { profile, target, parentPid, processes, readLog, transport });
     this.requests = new Set();
     this.generation = 0;
+    this.csrfRedactedUntil = 0;
+    this.supportsIncrementalMetadata = true;
   }
 
   async discover() {
     if (this.server && Date.now() - this.discoveredAt < 15000) return this.server;
+    if (Date.now() < this.csrfRedactedUntil) throw redactedTokenError();
     if (this.discovering) return this.discovering;
     const generation = this.generation;
     const task = (async () => {
       const rows = await this.processes({ target: this.target, parentPid: this.parentPid });
       if (generation !== this.generation) throw new Error('采集已取消');
       let server;
+      const singleCsrf = rows.length === 1 ? rows[0].command?.match(/--csrf_token(?:=|\s+)"?([^\s"]+)/)?.[1] : null;
+      const missingCsrf = rows.length === 1 && typeof rows[0].command === 'string' && Boolean(rows[0].command.trim()) && !singleCsrf;
       if (this.target === 'ide') {
         if (rows.length !== 1) throw new Error('等待唯一的 IDE 对话后台');
+        if (missingCsrf) {
+          this.csrfRedactedUntil = Date.now() + 60000;
+          throw redactedTokenError();
+        }
         const row = rows[0];
-        const csrf = row.command?.match(/--csrf_token(?:=|\s+)"?([^\s"]+)/)?.[1];
+        const csrf = singleCsrf;
         const candidates = [];
         if (csrf) for (const port of [...row.ports].slice(0, 16)) {
           if (generation !== this.generation) throw new Error('采集已取消');
@@ -47,9 +60,19 @@ class LanguageService {
         }
         if (candidates.length === 1) server = candidates[0];
       } else {
+        let redactedError = null;
         for (const file of logPaths(this.profile)) {
           try { server = serverFromDiscovery(await this.readLog(file, 'utf8'), rows); break; }
-          catch { /* Try the next known host log path; do not expose paths or credentials. */ }
+          catch (error) {
+            if (error?.code === 'CSRF_TOKEN_REDACTED') { redactedError = error; break; }
+            /* Try the next known host log path; do not expose paths or credentials. */
+          }
+        }
+        if (generation !== this.generation) throw new Error('采集已取消');
+        if (!server && !redactedError && missingCsrf) redactedError = redactedTokenError();
+        if (redactedError) {
+          this.csrfRedactedUntil = Date.now() + 60000;
+          throw redactedError;
         }
       }
       if (!server) throw new Error(rows.length > 1 ? '多个 AG 后台，暂不采集' : '等待 AG 本地统计接口');
@@ -94,7 +117,11 @@ class LanguageService {
         response.on('error', () => reject(new Error('统计连接中断')));
         response.on('aborted', () => reject(new Error('统计连接中断')));
         response.on('end', () => {
-          if (response.statusCode !== 200) return reject(new Error('当前 AG 统计接口不可用'));
+          if (response.statusCode !== 200) {
+            const error = new Error('当前 AG 统计接口不可用');
+            error.statusCode = response.statusCode;
+            return reject(error);
+          }
           try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
           catch { reject(new Error('AG 统计数据无法解析')); }
         });
@@ -107,15 +134,13 @@ class LanguageService {
     });
   }
 
-  async metadata(id, signal) {
-    if (!GUID.test(id)) throw new Error('无效的对话 ID');
+  async legacyMetadata(id, signal) {
     let first = await this.call('GetCascadeTrajectory', { cascadeId: id, trajectoryVerbosity: 2 }, signal);
     if (first.trajectory?.cascadeId?.toLowerCase() !== id.toLowerCase()) throw new Error('对话统计不匹配');
     const items = first.trajectory.generatorMetadata || [];
     const total = Number(first.numTotalGeneratorMetadata ?? items.length);
     first = null;
     if (!Array.isArray(items) || !Number.isSafeInteger(total) || total < items.length || total > 10000) throw new Error('统计样本范围不支持');
-    // Discard steps/body immediately. Never persist trajectories or enumerate conversations.
     let pages = 0;
     while (items.length < total) {
       if (++pages > 32) throw new Error('统计分页超过上限');
@@ -127,10 +152,59 @@ class LanguageService {
     return items;
   }
 
+  async metadata(id, signal, { offset = 0 } = {}) {
+    if (!GUID.test(id)) throw new Error('无效的对话 ID');
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > 10000) throw new Error('统计样本范围不支持');
+    const items = [];
+    let cursor = offset;
+    let total = null;
+    let pages = 0;
+    // Query lightweight generator metadata directly (no full trajectory steps serialization).
+    while (total === null || cursor < total) {
+      if (++pages > 64) throw new Error('统计分页超过上限');
+      let page;
+      try {
+        page = await this.call('GetCascadeTrajectoryGeneratorMetadata', {
+          cascadeId: id,
+          generatorMetadataOffset: cursor
+        }, signal);
+      } catch (error) {
+        if (pages === 1 && offset === 0 && [404, 405, 501].includes(error?.statusCode)) {
+          return this.legacyMetadata(id, signal);
+        }
+        throw error;
+      }
+      if (page?.trajectory?.cascadeId && page.trajectory.cascadeId.toLowerCase() !== id.toLowerCase()) {
+        throw new Error('对话统计不匹配');
+      }
+      const entries = page?.generatorMetadata ?? page?.generatorMetadatas ?? [];
+      if (!Array.isArray(entries)) throw new Error('统计分页不完整');
+      if (page?.numTotalGeneratorMetadata !== undefined && page?.numTotalGeneratorMetadata !== null) {
+        const parsedTotal = Number(page.numTotalGeneratorMetadata);
+        if (!Number.isSafeInteger(parsedTotal) || parsedTotal < 0 || parsedTotal > 10000) {
+          throw new Error('统计样本范围不支持');
+        }
+        total = parsedTotal;
+        if (total < offset) return { items: [], truncated: true, total };
+      }
+      if (!entries.length) {
+        if (total !== null && cursor < total) throw new Error('统计分页不完整');
+        break;
+      }
+      if (cursor + entries.length > 10000 || (total !== null && cursor + entries.length > total)) {
+        throw new Error('统计样本范围不支持');
+      }
+      items.push(...entries);
+      cursor += entries.length;
+    }
+    return offset > 0 ? { items, truncated: false, total } : items;
+  }
+
   reset() {
     this.generation++;
     this.server = null;
     this.discovering = null;
+    this.csrfRedactedUntil = 0;
     for (const request of this.requests) request.destroy();
     this.requests.clear();
   }

@@ -72,8 +72,26 @@ function fixture() {
 }
 
 const result = (conversationId = id) => ({ conversationId, state: 'live', sampledAt: Date.now(),
-  context: { usedTokens: 40000, maxTokens: 100000, usedFraction: .4, model: 'Model <not html>' },
-  speed: { tokensPerSecond: 50, ttftSeconds: .5, basis: 'response', shortSample: false } });
+  context: { usedTokens: 40000, maxTokens: 100000, usedFraction: .4, model: 'Model <not html>', endpointModel: 'gemini-3.8-flash-k' },
+  speed: { tokensPerSecond: 50, ttftSeconds: .5, basis: 'response', shortSample: false, model: 'Model <not html>', endpointModel: 'gemini-3.8-flash-k' } });
+
+test('layout work does not scale with historical buttons or run on idle ticks and closed-card scrolling', () => {
+  const f = fixture();
+  const query = f.doc.querySelectorAll;
+  let scans = 0;
+  f.doc.querySelectorAll = selector => {
+    assert.notEqual(selector, 'button,input,[role="button"],[role="combobox"]', 'Never scan historical controls');
+    scans++;
+    return query(selector);
+  };
+  f.install();
+  const initial = scans;
+  for (let i = 0; i < 60; i++) f.tick();
+  for (let i = 0; i < 60; i++) f.doc.events.scroll();
+  assert.equal(scans, initial);
+  assert.equal(f.frames.size, 0);
+  f.win.__easyagContext.dispose();
+});
 
 test('widget has a compact context marker; speed appears only in closable details', () => {
   const f = fixture(); f.install();
@@ -86,6 +104,8 @@ test('widget has a compact context marker; speed appears only in closable detail
   assert.doesNotMatch(f.shadow.getElementById('context-value').textContent, /tok\/s|上下文/);
   assert.equal(f.shadow.getElementById('speed').textContent, '50.0 tok/s');
   assert.equal(f.shadow.getElementById('model').textContent, 'Model <not html>', 'Model names stay text, not HTML');
+  assert.equal(f.shadow.getElementById('endpoint').textContent, 'gemini-3.8-flash-k');
+  assert.match(trigger.title, /gemini-3.8-flash-k/);
   trigger.events.click(); assert.equal(card.hidden, false); assert.equal(card.open, true);
   f.shadow.getElementById('close').events.click(); assert.equal(card.hidden, true);
   trigger.events.click(); assert.equal(card.hidden, false, 'Can reopen after closing');
@@ -142,5 +162,110 @@ test('a full context fills the circle and unknown capacity never invents a perce
   f.win.__easyagContext.receive(f.sent.at(-1).requestId, unknown);
   assert.equal(f.shadow.getElementById('context-value').textContent, '—');
   assert.equal(f.shadow.getElementById('context-fill').style.strokeDashoffset, '62.832');
+  f.win.__easyagContext.dispose();
+});
+
+test('endpoint model does not leak across a model switch when new endpoint is pending', () => {
+  const f = fixture(); f.install();
+  f.win.__easyagContext.receive(f.sent[0].requestId, {
+    conversationId: id,
+    state: 'live',
+    sampledAt: Date.now(),
+    context: { usedTokens: 10, maxTokens: 100, usedFraction: .1, model: 'Claude Sonnet', endpointModel: null },
+    speed: { tokensPerSecond: 40, ttftSeconds: .4, basis: 'response', shortSample: false, model: 'Gemini 3.8 Flash', endpointModel: 'gemini-3.8-flash-k' }
+  });
+  assert.equal(f.shadow.getElementById('endpoint').textContent, '—');
+  f.win.__easyagContext.dispose();
+});
+
+test('transcript mode renders estimated capacity, cache details, and host source note', () => {
+  const f = fixture(); f.install();
+  f.win.__easyagContext.receive(f.sent[0].requestId, {
+    conversationId: id,
+    state: 'live',
+    source: 'transcript',
+    sampledAt: Date.now(),
+    context: {
+      usedTokens: 256000,
+      maxTokens: 512000,
+      maxTokensEstimated: true,
+      usedFraction: 0.5,
+      cacheReadTokens: 200000,
+      outputTokens: 300,
+      model: '',
+      endpointModel: 'gemini-4-neon-xhigh'
+    },
+    speed: null
+  });
+  assert.equal(f.shadow.getElementById('context-value').textContent, '50');
+  assert.equal(f.shadow.getElementById('context-value').style.fontSize, '');
+  assert.match(f.shadow.getElementById('usage').textContent, /256K \/ ~512K tokens（参考） · 缓存 200K/);
+  assert.equal(f.shadow.getElementById('endpoint').textContent, 'gemini-4-neon-xhigh');
+  assert.equal(f.shadow.getElementById('speed').textContent, '暂不支持');
+  assert.match(f.shadow.getElementById('speedNote').textContent, /本地只读对话记录/);
+  assert.match(f.shadow.getElementById('updated').textContent, /transcript\.jsonl/);
+  f.win.__easyagContext.dispose();
+});
+
+test('transcript mode renders compact token count when reference capacity is unknown', () => {
+  const f = fixture(); f.install();
+  f.win.__easyagContext.receive(f.sent[0].requestId, {
+    conversationId: id,
+    state: 'live',
+    source: 'transcript',
+    sampledAt: Date.now(),
+    context: {
+      usedTokens: 477123,
+      maxTokens: null,
+      maxTokensEstimated: false,
+      usedFraction: null,
+      cacheReadTokens: 400000,
+      outputTokens: 350,
+      model: '',
+      endpointModel: 'custom-model'
+    },
+    speed: null
+  });
+  const valueNode = f.shadow.getElementById('context-value');
+  assert.equal(valueNode.textContent, '477.1K');
+  assert.equal(valueNode.style.fontSize, '5.5px');
+  assert.equal(f.shadow.getElementById('context-fill').style.strokeDashoffset, '62.832');
+  assert.match(f.shadow.getElementById('usage').textContent, /477\.1K \/ 容量未知 tokens · 缓存 400K/);
+  assert.match(f.shadow.getElementById('trigger').attrs['aria-label'], /477\.1K/);
+  f.win.__easyagContext.dispose();
+});
+
+test('conversation-db mode renders full context, speed, TTFT, and nowrap dt layout', () => {
+  const f = fixture(); f.install();
+  f.win.__easyagContext.receive(f.sent[0].requestId, {
+    conversationId: id,
+    state: 'live',
+    source: 'conversation-db',
+    sampledAt: Date.now(),
+    context: {
+      usedTokens: 158200,
+      maxTokens: 512000,
+      usedFraction: 158200 / 512000,
+      model: 'Gemini 4 Neon (XHigh)',
+      endpointModel: 'gemini-4-neon'
+    },
+    speed: {
+      tokensPerSecond: 190.5,
+      ttftSeconds: 38.81,
+      basis: 'response',
+      shortSample: false,
+      model: 'Gemini 4 Neon (XHigh)',
+      endpointModel: 'gemini-4-neon'
+    }
+  });
+  assert.equal(f.shadow.getElementById('context-value').textContent, '31');
+  assert.equal(f.shadow.getElementById('usage').textContent, '158.2K / 512K tokens');
+  assert.equal(f.shadow.getElementById('model').textContent, 'Gemini 4 Neon (XHigh)');
+  assert.equal(f.shadow.getElementById('endpoint').textContent, 'gemini-4-neon');
+  assert.equal(f.shadow.getElementById('speed').textContent, '190.5 tok/s');
+  assert.equal(f.shadow.getElementById('ttft').textContent, '38.81 秒');
+  assert.match(f.shadow.getElementById('speedNote').textContent, /按可见输出计算/);
+  assert.match(f.shadow.getElementById('updated').textContent, /本地只读对话数据库/);
+  assert.match(f.shadow.children[0].children[0].textContent, /dt\{opacity:\.7;white-space:nowrap;flex:none\}/);
   f.win.__easyagContext.dispose();
 });
