@@ -27,11 +27,18 @@ description: >-
   - 核心转型：**100% 零修改官方文件**，专注「免 TUN 代理注入」、「实时可逆 DOM 汉化」与「免重装热更新」。
   - v4.0.1：原生顶栏与面板浅色/深色主题双向联动同步。
   - v4.0.2 ~ v4.0.3：macOS 菜单栏驻留优化（关闭窗口自动隐藏 Dock 图标）、模型名称解析与输入框上下文圆环。
-* **v4.0.4 Lite（当前版本）**：
+* **v4.0.4 Lite**：
   - **新增 Antigravity IDE 支持**：在启动器中支持选择「桌面版」或「IDE 版」，实现 IDE 进程代理注入。
   - **IDE 上下文圆环**：突破 IDE 单页无 URL 变化的限制，通过监听可见 Preact 组件的 `cascadeId`，读取语言服务只读 RPC，在输入框附近内嵌上下文 Token 占比与输出速度。
   - **安装路径弹窗**：支持自动发现、手动选择、路径恢复默认。
   - **构建打包重构**：引入统一的 `scripts/package.cjs` 与全动态 GitHub Actions，去除硬编码版本。
+* **v4.0.5 Lite**：
+  - **AG 退出后台残留进程恢复**：新增 `adapters/desktop/process-control.js`，识别当前用户在目标路径下的残留进程（如 sidecar 等），提供专用清理重试弹窗。
+  - **端点模型标识分离**：上下文圆环支持将 Protobuf 1.19 返回的底层 `responseModel` 与 UI 显示名称分开展示。
+  - **汉化跟进**：补充 Antigravity 2.31 设置与权限提示等 238 条词典项。
+* **v4.0.6 Lite（当前版本）**：
+  - **长对话性能优化**：修复长对话下上下文统计轮询、圆环布局重绘与汉化监听开销（增量元数据刷新与会话截断恢复）。
+  - **macOS 菜单栏自适应图标**：改用随深浅色模式自适应的单色 Template 托盘图标 (`tray-template.png`)。
 
 ### 3. 发布物标准命名规范（勿执行猜解）
 * Windows: `EasyAntigravity-${version}-${edition}-windows-x64.zip`
@@ -99,6 +106,7 @@ description: >-
 
 #### `adapters/desktop/` —— 目标宿主适配层
 - `discovery.js`：扫描系统注册表、应用目录，自动定位 Antigravity 桌面端与 IDE 的可执行文件路径；支持跨平台路径标准化（Windows UNC 路径清洗）。
+- `process-control.js`：探测与安全终止指定安装路径下的残留后台进程（跨平台 PID、所属用户与进程树强校验，避免误杀）。
 - `cdp.js`：基于 `ws` 库封装 Chrome DevTools Protocol 客户端。监听回环端口（如 `DevToolsActivePort`），负责 Attach 页面、脚本注入、网络与 DOM 监听、断开重连。
 - `language-service-discovery.js` & `language-service.js`：针对 IDE 的专用适配器。通过进程树过滤掉代码补全（`--enable_lsp`），精确定位对话后台进程，探测专属回环端口并查询只读指标。
 - `renderer.js`：负责将汉化词典、监控脚本安全序列化为可注入的 JavaScript 字符串。
