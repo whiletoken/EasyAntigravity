@@ -33,7 +33,7 @@ function getArg(name, defaultValue = null) {
 }
 const hasFlag = (name) => args.includes(`--${name}`);
 
-if (hasFlag('help') || hasFlag('h')) {
+if (require.main === module && (hasFlag('help') || hasFlag('h'))) {
   console.log(`
 EasyAntigravity Build & Package Tool
 
@@ -76,18 +76,6 @@ const edition = pkg.edition || 'lite';
 const artifactName = `${productName}-${version}-${edition}-${archLabel}`;
 const zipName = `${artifactName}.zip`;
 
-console.log('='.repeat(60));
-console.log(`EasyAntigravity Packager: ${productName} v${version} (${edition})`);
-console.log(`Target: ${target} [${archLabel}]`);
-console.log('='.repeat(60));
-
-// Ensure ~/.cargo/bin is in PATH if not already present
-const cargoBin = path.join(os.homedir(), '.cargo', 'bin');
-if (fs.existsSync(cargoBin) && !process.env.PATH.split(path.delimiter).includes(cargoBin)) {
-  process.env.PATH = `${cargoBin}${path.delimiter}${process.env.PATH}`;
-  console.log(`[Env] Injected ${cargoBin} into PATH`);
-}
-
 // Helper to run commands
 function run(cmd, opts = {}) {
   console.log(`\n> ${cmd}`);
@@ -118,7 +106,62 @@ async function ensureNodeLicense(destinationPath) {
   }
 }
 
+/** Resolve the PowerShell executable for Windows archive operations, preferring PowerShell 7 (`pwsh`). */
+function resolveWindowsPowerShell(probe = command => execFileSync(command, ['-NoProfile', '-NonInteractive', '-Command', 'exit 0'], { stdio: 'ignore', windowsHide: true })) {
+  try {
+    probe('pwsh');
+    return 'pwsh';
+  } catch {
+    return 'powershell';
+  }
+}
+
+/** Build a PowerShell command that fails fast and isolates Windows PowerShell 5.1 from PowerShell 7 archive modules. */
+function buildWindowsArchiveScript(action) {
+  const cmdlet = action === 'compress'
+    ? 'Compress-Archive -LiteralPath $env:EASYAG_ARCHIVE_SRC -DestinationPath $env:EASYAG_ARCHIVE_DST -Force'
+    : 'Expand-Archive -LiteralPath $env:EASYAG_ARCHIVE_SRC -DestinationPath $env:EASYAG_ARCHIVE_DST -Force';
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    'if ($PSVersionTable.PSVersion.Major -lt 6) {',
+    "  $archiveModule = Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Archive\\Microsoft.PowerShell.Archive.psd1'",
+    '  if (Test-Path -LiteralPath $archiveModule) { Import-Module -Name $archiveModule -Force }',
+    '}',
+    cmdlet
+  ].join('; ');
+}
+
+/** Run Compress-Archive or Expand-Archive on Windows without PS 5.1 / PS 7 module mismatches. */
+function runWindowsArchive(action, sourcePath, destinationPath) {
+  const shellExe = resolveWindowsPowerShell();
+  execFileSync(
+    shellExe,
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', buildWindowsArchiveScript(action)],
+    {
+      stdio: 'inherit',
+      windowsHide: true,
+      env: {
+        ...process.env,
+        EASYAG_ARCHIVE_SRC: sourcePath,
+        EASYAG_ARCHIVE_DST: destinationPath
+      }
+    }
+  );
+}
+
 async function main() {
+  console.log('='.repeat(60));
+  console.log(`EasyAntigravity Packager: ${productName} v${version} (${edition})`);
+  console.log(`Target: ${target} [${archLabel}]`);
+  console.log('='.repeat(60));
+
+  // Ensure ~/.cargo/bin is in PATH if not already present
+  const cargoBin = path.join(os.homedir(), '.cargo', 'bin');
+  if (fs.existsSync(cargoBin) && !process.env.PATH.split(path.delimiter).includes(cargoBin)) {
+    process.env.PATH = `${cargoBin}${path.delimiter}${process.env.PATH}`;
+    console.log(`[Env] Injected ${cargoBin} into PATH`);
+  }
+
   const distDir = path.join(root, 'dist-tauri');
   if (hasFlag('clean')) {
     console.log('[Clean] Removing dist-tauri directory...');
@@ -202,7 +245,7 @@ async function main() {
     // Compress to ZIP
     console.log(`[Package] Creating ZIP archive: ${zipPath}`);
     if (process.platform === 'win32') {
-      execSync(`powershell -NoProfile -ExecutionPolicy Bypass -Command "Compress-Archive -LiteralPath '${stage}' -DestinationPath '${zipPath}' -Force"`, { stdio: 'inherit' });
+      runWindowsArchive('compress', stage, zipPath);
     } else {
       // Cross-compiling / bundling from Unix
       execSync(`cd "${distDir}" && zip -qr "${zipName}" "${artifactName}"`, { stdio: 'inherit' });
@@ -213,7 +256,7 @@ async function main() {
     fs.rmSync(verifyDir, { recursive: true, force: true });
     fs.mkdirSync(verifyDir, { recursive: true });
     if (process.platform === 'win32') {
-      execSync(`powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath '${zipPath}' -DestinationPath '${verifyDir}' -Force"`, { stdio: 'inherit' });
+      runWindowsArchive('extract', zipPath, verifyDir);
     } else {
       execSync(`unzip -q "${zipPath}" -d "${verifyDir}"`, { stdio: 'inherit' });
     }
@@ -356,7 +399,15 @@ async function main() {
   }
 }
 
-main().catch(err => {
-  console.error('\n[Packaging Error]:', err.message);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch(err => {
+    console.error('\n[Packaging Error]:', err.message);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  resolveWindowsPowerShell,
+  buildWindowsArchiveScript,
+  runWindowsArchive
+};
