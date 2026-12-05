@@ -302,6 +302,10 @@ body {
 .card:hover {
   border-color: var(--card-border-hover);
 }
+.compact-card {
+  padding: clamp(8px, 1.3vh, 11px) clamp(12px, 2vw, 18px);
+  border-radius: 12px;
+}
 .card-label {
   font-size: 10.5px;
   text-transform: uppercase;
@@ -445,6 +449,10 @@ input:checked + .slider {
 }
 input:checked + .slider:before {
   transform: translateX(18px);
+}
+.switch input:focus-visible + .slider {
+  outline: 2px solid rgba(129, 140, 248, 0.72);
+  outline-offset: 2px;
 }
 
 /* Switch 禁用与置灰锁定状态 */
@@ -917,7 +925,7 @@ select:focus-visible {
   *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
 }
 
-@media (max-height: 440px) {
+@media (max-height: 490px) {
   body { overflow-y: auto; }
   .advanced { flex: 0 0 150px; }
 }

@@ -8,7 +8,8 @@ const DEFAULTS = Object.freeze({
   enableProxy: true,
   targetApp: 'auto',
   customHubPath: '',
-  customIdePath: ''
+  customIdePath: '',
+  autoStart: false
 });
 
 function normalizeHost(input) {
@@ -44,7 +45,7 @@ function normalizeSettings(input = {}, previous = DEFAULTS) {
     if (typeof raw !== 'string') throw new Error('代理地址必须是字符串');
     result.host = normalizeHost(raw);
   }
-  for (const key of ['enableI18n', 'enableContextMonitor', 'enableProxy']) {
+  for (const key of ['enableI18n', 'enableContextMonitor', 'enableProxy', 'autoStart']) {
     if (input[key] !== undefined) {
       if (typeof input[key] !== 'boolean') throw new Error(`${key} 必须是布尔值`);
       result[key] = input[key];

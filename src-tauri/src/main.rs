@@ -134,8 +134,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-fn start_backend(app: &tauri::AppHandle) -> Result<u16, Box<dyn std::error::Error>> {
-    let exe_dir = normalize_path(std::env::current_exe()?.parent().ok_or("Missing executable directory")?);
+fn start_backend(app: &tauri::AppHandle, autostart_launch: bool) -> Result<u16, Box<dyn std::error::Error>> {
+    let current_exe = normalize_path(std::env::current_exe()?);
+    let exe_dir = normalize_path(current_exe.parent().ok_or("Missing executable directory")?);
     let resources = {
         let candidate = match app.path().resource_dir() {
             Ok(p) => normalize_path(p.join("backend")),
@@ -167,6 +168,8 @@ fn start_backend(app: &tauri::AppHandle) -> Result<u16, Box<dyn std::error::Erro
         .current_dir(&resources)
         .env("EASYAG_TAURI", "1")
         .env("EASYAG_NOCONSOLE", "1")
+        .env("EASYAG_EXEC_PATH", &current_exe)
+        .env("EASYAG_AUTOSTART", if autostart_launch { "1" } else { "0" })
         .env("EASYAG_DATA_DIR", &data)
         .env("EASYAG_READY_FILE", &ready)
         .stdin(Stdio::piped())
@@ -269,8 +272,10 @@ fn start_backend(app: &tauri::AppHandle) -> Result<u16, Box<dyn std::error::Erro
 
 fn main() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            show_main_window(app);
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !args.iter().any(|arg| arg == "--autostart") {
+                show_main_window(app);
+            }
         }))
         .manage(Backend {
             child: Mutex::new(None),
@@ -279,12 +284,18 @@ fn main() {
         })
         .setup(|app| {
             let _ = setup_tray(app);
+            let autostart_launch = std::env::args().any(|arg| arg == "--autostart");
             #[cfg(target_os = "macos")]
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_title("EasyAntigravity Lite (macOS)");
             }
+            if autostart_launch {
+                hide_main_window(&app.handle());
+            } else {
+                show_main_window(&app.handle());
+            }
             let handle = app.handle().clone();
-            std::thread::spawn(move || match start_backend(&handle) {
+            std::thread::spawn(move || match start_backend(&handle, autostart_launch) {
                 Ok(port) => {
                     if let Ok(mut slot) = handle.state::<Backend>().port.lock() {
                         *slot = Some(port);
@@ -295,6 +306,7 @@ fn main() {
                 }
                 Err(error) => {
                     stop_backend(&handle.state::<Backend>());
+                    show_main_window(&handle);
                     if let Some(window) = handle.get_webview_window("main") {
                         let message = format!("EasyAG 启动失败：{error}");
                         let _ = window.eval(&format!(

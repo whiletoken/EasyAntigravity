@@ -1,6 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { createSettings, assertLaunchSettingsMutable } = require('../core/settings');
+const { createSettings, normalizeSettings, assertLaunchSettingsMutable } = require('../core/settings');
 const { Events } = require('../core/events');
 const { Session } = require('../core/session');
 const { writeJson } = require('../core/storage');
@@ -10,19 +10,31 @@ const { CdpHub } = require('../adapters/desktop/cdp');
 const { rendererSource } = require('../adapters/desktop/renderer');
 const { createDesktopAdapter } = require('../adapters/desktop');
 const { createHost } = require('./host');
+const { createAutoStart } = require('./autostart');
 const { createApi } = require('./api');
 const { LanguageService } = require('../adapters/desktop/language-service');
 const { ContextMonitor } = require('../features/context-monitor');
 const { ConversationDbContext } = require('../features/conversation-db-context');
 const { TranscriptContext } = require('../features/transcript-context');
 
-function createApplication({ rootDir, dataDir, native = false, testMode = false, fetchBytes, onClose = () => {} }) {
+function createApplication({
+  rootDir,
+  dataDir,
+  native = false,
+  testMode = false,
+  execPath = process.env.EASYAG_EXEC_PATH || '',
+  autostartLaunch = process.env.EASYAG_AUTOSTART === '1',
+  autoStart: injectedAutoStart,
+  fetchBytes,
+  onClose = () => {}
+}) {
   fs.mkdirSync(dataDir, { recursive: true });
   const events = new Events(dataDir);
   const settings = createSettings(path.join(dataDir, 'settings.json'));
   const desktop = createDesktopAdapter(testMode);
   let dictionary = loadDictionary(rootDir, dataDir);
   const host = createHost({ native, testMode, events });
+  const autoStart = injectedAutoStart || createAutoStart({ native, execPath, testMode });
   const contextMonitor = new ContextMonitor(
     new LanguageService({ profile: desktop.profile }),
     { transcriptFallback: new ConversationDbContext({ fallback: new TranscriptContext() }) }
@@ -72,7 +84,7 @@ function createApplication({ rootDir, dataDir, native = false, testMode = false,
   });
   let closing;
   const app = {
-    rootDir, dataDir, events, settings, desktop, host, cdp, session, contextMonitor, updater,
+    rootDir, dataDir, events, settings, desktop, host, autoStart, cdp, session, contextMonitor, updater,
     status() {
       const currentSettings = settings.get();
       const allTargets = desktop.discoverAllTargets ? desktop.discoverAllTargets(currentSettings) : {};
@@ -81,6 +93,7 @@ function createApplication({ rootDir, dataDir, native = false, testMode = false,
       return {
         ...currentSettings,
         proxyHost: currentSettings.host,
+        autoStartSupported: Boolean(autoStart.supported),
         ...session.snapshot(),
         ...cdp.status,
         ...updater.currentState(),
@@ -102,9 +115,17 @@ function createApplication({ rootDir, dataDir, native = false, testMode = false,
     async configure(input) {
       const previous = settings.get();
       assertLaunchSettingsMutable(input, previous, session.phase);
+      const validated = normalizeSettings(input, previous);
+      if (validated.autoStart !== previous.autoStart) {
+        await autoStart.setEnabled(validated.autoStart);
+      }
       const next = settings.update(input);
       if (next.enableContextMonitor !== previous.enableContextMonitor) contextMonitor.reset();
       await cdp.refresh();
+      if (next.autoStart !== previous.autoStart) {
+        events.log('SYSTEM', next.autoStart ? '已开启开机自动启动（静默启动至托盘）' : '已关闭开机自动启动', 'tag-proxy');
+        events.publish(app.status());
+      }
       if (next.enableI18n !== previous.enableI18n) events.log('I18N', next.enableI18n ? '汉化已开启' : '汉化已关闭，原文已恢复', 'tag-i18n');
       if (next.enableContextMonitor !== previous.enableContextMonitor) events.log('SYSTEM', next.enableContextMonitor ? '上下文监控已开启（只读）' : '上下文监控已关闭，上下文圆环已移除', 'tag-proxy');
       if (input.enableProxy !== undefined && input.enableProxy !== previous.enableProxy) {
@@ -135,6 +156,19 @@ function createApplication({ rootDir, dataDir, native = false, testMode = false,
     async start() {
       const port = await api.listen(native ? 0 : 19823);
       events.log('SYSTEM', `EasyAG 桌面内核就绪，已载入 ${Object.keys(dictionary).length} 条汉化词条`, 'tag-proxy');
+      if (autostartLaunch) {
+        events.log('SYSTEM', '已随系统开机启动，当前在托盘静默运行', 'tag-proxy');
+      }
+      if (autoStart.supported && !testMode && settings.get().autoStart) {
+        try {
+          const synced = await autoStart.sync(true);
+          if (synced?.synced) {
+            events.log('SYSTEM', '已同步更新开机启动路径', 'tag-proxy');
+          }
+        } catch (error) {
+          events.log('SYSTEM', `同步开机启动失败: ${error.message}`, 'tag-warn');
+        }
+      }
       if (process.env.EASYAG_READY_FILE) writeJson(process.env.EASYAG_READY_FILE, { port, pid: process.pid });
       if (!native && !testMode) host.open(`http://127.0.0.1:${port}`);
       void session.attachExisting().catch(error => events.log('SYSTEM', error.message, 'tag-warn'));

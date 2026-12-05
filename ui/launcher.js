@@ -9,6 +9,8 @@ let stream;
 let pollTimer;
 let launchPending = false;
 let cleanupPending = false;
+let autoStartPending = false;
+let autoStartSupported = true;
 let activeTarget = 'hub';
 let activeTargetName = 'Antigravity';
 let clientRunningState = false;
@@ -189,6 +191,24 @@ function renderStatus(status) {
     element('proxyToggle').checked = status.enableProxy;
     updateProxyUi(status.enableProxy);
   }
+  if (status.autoStartSupported !== undefined) {
+    autoStartSupported = Boolean(status.autoStartSupported);
+    const toggle = element('autoStartToggle');
+    const switchLabel = element('autoStartSwitch');
+    const hint = element('autoStartHint');
+    if (toggle && !autoStartPending) toggle.disabled = !autoStartSupported;
+    if (switchLabel) {
+      switchLabel.title = autoStartSupported
+        ? '开机后自动在后台托盘运行 EasyAG'
+        : '仅桌面客户端支持开机启动';
+    }
+    if (hint) {
+      hint.textContent = autoStartSupported ? '· 静默启动至托盘' : '· 仅桌面客户端可用';
+    }
+  }
+  if (status.autoStart !== undefined && element('autoStartToggle') && !autoStartPending) {
+    element('autoStartToggle').checked = Boolean(status.autoStart);
+  }
   if (status.phase && !(launchPending && status.phase === 'idle')) renderPhase(status.phase, activeTargetName);
   if (status.dictEntries !== undefined) {
     element('dictCountBadge').textContent = `· 已载入 ${status.dictEntries} 词条`;
@@ -229,6 +249,7 @@ function loadSettings(status) {
   if (element('proxyToggle')) element('proxyToggle').checked = status.enableProxy !== false;
   element('i18nToggle').checked = status.enableI18n;
   element('contextMonitorToggle').checked = status.enableContextMonitor;
+  if (element('autoStartToggle')) element('autoStartToggle').checked = Boolean(status.autoStart);
   updateProxyUi(status.enableProxy !== false);
   renderStatus(status);
 }
@@ -243,6 +264,9 @@ function persistSettings() {
     enableContextMonitor: element('contextMonitorToggle').checked,
     targetApp: activeTarget
   };
+  if (autoStartSupported && element('autoStartToggle')) {
+    payload.autoStart = element('autoStartToggle').checked;
+  }
   settingsQueue = settingsQueue.catch(() => {}).then(() => api.configure(payload));
   return settingsQueue;
 }
@@ -540,6 +564,21 @@ for (const id of ['proxyHostInput', 'proxyPortInput', 'proxyToggle', 'i18nToggle
     persistSettings().catch(report);
   });
 }
+element('autoStartToggle')?.addEventListener('change', async event => {
+  const input = event.target;
+  const nextValue = input.checked;
+  autoStartPending = true;
+  input.disabled = true;
+  try {
+    await persistSettings();
+  } catch (error) {
+    input.checked = !nextValue;
+    report(error);
+  } finally {
+    autoStartPending = false;
+    input.disabled = !autoStartSupported;
+  }
+});
 
 async function init() {
   applyTheme(currentTheme());

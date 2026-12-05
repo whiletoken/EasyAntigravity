@@ -13,10 +13,11 @@
         "label": "main",
         "title": "EasyAntigravity Lite",
         "width": 450,
-        "height": 560,
+        "height": 605,
         "minWidth": 380,
         "minHeight": 460,
-        "center": true
+        "center": true,
+        "visible": false
       }
     ],
     "security": {

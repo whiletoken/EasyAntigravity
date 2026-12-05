@@ -99,6 +99,17 @@
     </div>
   </div>
 
+  <!-- 卡片 3: 系统自启动 -->
+  <div class="card compact-card" id="autoStartRow">
+    <div class="row">
+      <span style="font-weight: 500;">开机自动启动 <span id="autoStartHint" style="font-size: 11px; color: var(--text-dark);">· 静默启动至托盘</span></span>
+      <label class="switch" id="autoStartSwitch" title="开机后自动在后台托盘运行 EasyAG">
+        <input type="checkbox" id="autoStartToggle" role="switch" aria-label="开机自动启动">
+        <span class="slider"></span>
+      </label>
+    </div>
+  </div>
+
   <!-- 启动目标选择器：常显，支持桌面版与 IDE 版随时切换与查看 -->
   <div class="target-switcher" id="targetSwitcher">
     <span class="switcher-label">启动目标</span>

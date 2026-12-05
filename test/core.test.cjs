@@ -87,10 +87,11 @@ test('Settings validate values and lock port only while running', () => {
   assert.throws(() => normalizeSettings({ enableI18n: 'false' }));
   assert.throws(() => normalizeSettings({ enableContextMonitor: 'true' }));
   assert.throws(() => normalizeSettings({ enableProxy: 'true' }));
+  assert.throws(() => normalizeSettings({ autoStart: 'true' }));
   assert.throws(() => normalizeSettings({ host: 'invalid space host' }));
   assert.throws(() => normalizeSettings({ host: 123 }));
   const normalized = normalizeSettings({ port: 7897, host: '192.168.1.100', enableI18n: false, enableContextMonitor: true });
-  assert.deepEqual(normalized, { port: 7897, host: '192.168.1.100', enableI18n: false, enableContextMonitor: true, enableProxy: true, targetApp: 'auto', customHubPath: '', customIdePath: '' });
+  assert.deepEqual(normalized, { port: 7897, host: '192.168.1.100', enableI18n: false, enableContextMonitor: true, enableProxy: true, targetApp: 'auto', customHubPath: '', customIdePath: '', autoStart: false });
   assert.equal(normalizeSettings({ host: 'http://192.168.31.50:8888/' }).host, '192.168.31.50');
   assert.equal(normalizeSettings({ proxyHost: 'localhost' }).host, 'localhost');
   assert.throws(() => normalizeSettings({ customHubPath: 123 }));
@@ -105,7 +106,7 @@ test('Settings validate values and lock port only while running', () => {
   assert.throws(() => assertLaunchSettingsMutable({ port: 10808 }, normalized, 'running'));
   assert.throws(() => assertLaunchSettingsMutable({ host: '10.0.0.1' }, normalized, 'running'));
   assert.doesNotThrow(() => assertLaunchSettingsMutable({ host: '10.0.0.1' }, normalized, 'idle'));
-  assert.doesNotThrow(() => assertLaunchSettingsMutable({ enableI18n: true, enableContextMonitor: false }, normalized, 'running'));
+  assert.doesNotThrow(() => assertLaunchSettingsMutable({ enableI18n: true, enableContextMonitor: false, autoStart: true }, normalized, 'running'));
 });
 
 test('buildProxyLaunch respects enableProxy=false for direct connection and custom host/port', () => {
@@ -277,4 +278,145 @@ test('Updater verifies SHA-256 for dictionary and runtime overlays and supports 
   assert.equal(isAllowedRuntimePath('features/i18n.js'), true);
   assert.equal(isAllowedRuntimePath('../evil.js'), false);
   assert.equal(isAllowedRuntimePath('assets/payload.exe'), false);
+});
+
+test('createAutoStart manages Windows, macOS, and Linux startup entries safely', async t => {
+  const { createAutoStart, WIN_RUN_KEY, WIN_VALUE_NAME, MAC_LABEL } = require('../desktop/autostart');
+
+  // Windows registry mock
+  let registryValue = null;
+  const regCalls = [];
+  const winAuto = createAutoStart({
+    native: true,
+    platform: 'win32',
+    execPath: 'C:\\Program Files\\EasyAG\\EasyAntigravity.exe',
+    execFileImpl(file, args, opts, cb) {
+      regCalls.push({ file, args });
+      if (args[0] === 'add') {
+        registryValue = args[args.indexOf('/d') + 1];
+        cb(null, 'The operation completed successfully.\r\n', '');
+        return;
+      }
+      if (args[0] === 'query') {
+        if (!registryValue) {
+          cb(Object.assign(new Error('Command failed'), { code: 1 }), '', 'ERROR: The system was unable to find the specified registry key or value.\r\n');
+          return;
+        }
+        cb(null, `\r\n${WIN_RUN_KEY}\r\n    ${WIN_VALUE_NAME}    REG_SZ    ${registryValue}\r\n`, '');
+        return;
+      }
+      if (args[0] === 'delete') {
+        if (!registryValue) {
+          cb(Object.assign(new Error('Command failed'), { code: 1 }), '', 'ERROR: The system was unable to find the specified registry key or value.\r\n');
+          return;
+        }
+        registryValue = null;
+        cb(null, 'The operation completed successfully.\r\n', '');
+      }
+    }
+  });
+  assert.equal(winAuto.supported, true);
+  await winAuto.setEnabled(true);
+  assert.equal(registryValue, '"C:\\Program Files\\EasyAG\\EasyAntigravity.exe" --autostart');
+  assert.deepEqual((await winAuto.inspect()), {
+    supported: true,
+    enabled: true,
+    command: '"C:\\Program Files\\EasyAG\\EasyAntigravity.exe" --autostart'
+  });
+  // Calling sync when path already matches must not rewrite registry
+  const beforeSyncCalls = regCalls.length;
+  assert.equal((await winAuto.sync(true)).synced, false);
+  assert.equal(regCalls.length, beforeSyncCalls + 1);
+  // Moving executable updates stale path on sync
+  registryValue = '"D:\\Old\\EasyAntigravity.exe" --autostart';
+  assert.equal((await winAuto.sync(true)).synced, true);
+  assert.equal(registryValue, '"C:\\Program Files\\EasyAG\\EasyAntigravity.exe" --autostart');
+  await winAuto.setEnabled(false);
+  assert.equal(registryValue, null);
+  // Deleting when already missing is idempotent
+  await assert.doesNotReject(() => winAuto.setEnabled(false));
+
+  // macOS LaunchAgent plist
+  const macHome = fs.mkdtempSync(path.join(os.tmpdir(), 'easyag-mac-home-'));
+  t.after(() => fs.rmSync(macHome, { recursive: true, force: true }));
+  const macAuto = createAutoStart({
+    native: true,
+    platform: 'darwin',
+    homeDir: macHome,
+    execPath: '/Applications/EasyAntigravity & Beta.app/Contents/MacOS/EasyAntigravity'
+  });
+  const plistFile = path.join(macHome, 'Library', 'LaunchAgents', `${MAC_LABEL}.plist`);
+  await macAuto.setEnabled(true);
+  const plistContent = fs.readFileSync(plistFile, 'utf8');
+  assert.ok(plistContent.includes('/Applications/EasyAntigravity &amp; Beta.app/Contents/MacOS/EasyAntigravity'));
+  assert.ok(plistContent.includes('<string>--autostart</string>'));
+  assert.equal((await macAuto.sync(true)).synced, false);
+  await macAuto.setEnabled(false);
+  assert.equal(fs.existsSync(plistFile), false);
+
+  // Linux XDG desktop entry
+  const linuxConfig = fs.mkdtempSync(path.join(os.tmpdir(), 'easyag-linux-cfg-'));
+  t.after(() => fs.rmSync(linuxConfig, { recursive: true, force: true }));
+  const linuxAuto = createAutoStart({
+    native: true,
+    platform: 'linux',
+    configHome: linuxConfig,
+    execPath: '/opt/EasyAG/easyantigravity'
+  });
+  const desktopFile = path.join(linuxConfig, 'autostart', 'easyantigravity.desktop');
+  await linuxAuto.setEnabled(true);
+  assert.ok(fs.readFileSync(desktopFile, 'utf8').includes('Exec="/opt/EasyAG/easyantigravity" --autostart'));
+  await linuxAuto.setEnabled(false);
+  assert.equal(fs.existsSync(desktopFile), false);
+
+  // Unsupported non-native environment refuses enabling but allows false
+  const unsupported = createAutoStart({ native: false, execPath: '' });
+  assert.equal(unsupported.supported, false);
+  await assert.rejects(() => unsupported.setEnabled(true), /仅桌面客户端支持开机启动/);
+  await assert.doesNotReject(() => unsupported.setEnabled(false));
+});
+
+test('Application configure rolls back autoStart setting when OS registration fails and syncs on start', async t => {
+  const { createApplication } = require('../desktop/application');
+  const rootDir = path.resolve(__dirname, '..');
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'easyag-app-autostart-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+  let shouldFail = true;
+  let enabledState = false;
+  let syncCalls = 0;
+  const app = createApplication({
+    rootDir,
+    dataDir,
+    native: true,
+    testMode: false,
+    autoStart: {
+      supported: true,
+      async setEnabled(val) {
+        if (shouldFail) throw new Error('拒绝访问注册表');
+        enabledState = val;
+      },
+      async sync(val) {
+        syncCalls++;
+        enabledState = val;
+        return { ok: true, synced: true };
+      }
+    }
+  });
+
+  await assert.rejects(() => app.configure({ autoStart: true }), /拒绝访问注册表/);
+  assert.equal(app.settings.get().autoStart, false);
+
+  shouldFail = false;
+  await app.configure({ autoStart: true });
+  assert.equal(app.settings.get().autoStart, true);
+  assert.equal(enabledState, true);
+  assert.equal(app.status().autoStartSupported, true);
+
+  await app.start();
+  try {
+    assert.equal(syncCalls, 1);
+  } finally {
+    await app.close('test-cleanup');
+  }
 });

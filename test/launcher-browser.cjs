@@ -19,13 +19,14 @@ async function main() {
   const calls = [];
   const status = {
     activeTarget: 'hub', phase: 'idle', port: 7890, enableProxy: true,
-    enableI18n: true, enableContextMonitor: true, clientRunning: false,
+    enableI18n: true, enableContextMonitor: true, autoStart: false, autoStartSupported: true, clientRunning: false,
     targets: {
       hub: { exists: true, appExe: 'C:\\Synthetic\\Antigravity.exe' },
       ide: { exists: false, appExe: '' }
     }
   };
   let failLaunch = false;
+  let failAutoStart = false;
   let conflict = false;
   let cleanupFails = false;
   const server = http.createServer(async (req, res) => {
@@ -45,7 +46,13 @@ async function main() {
     let result = { ok: true };
     if (route === '/api/status') result = status;
     if (route === '/api/logs') result = [];
-    if (route === '/api/config' && input.targetApp) status.activeTarget = input.targetApp;
+    if (route === '/api/config') {
+      if (failAutoStart && input.autoStart !== undefined) { res.statusCode = 400; result = { ok: false, error: '拒绝访问注册表' }; }
+      else {
+        if (input.targetApp) status.activeTarget = input.targetApp;
+        if (input.autoStart !== undefined) status.autoStart = input.autoStart;
+      }
+    }
     if (route === '/api/set-target-path' || route === '/api/browse-exe') {
       const exe = route === '/api/browse-exe' ? 'D:\\Synthetic\\Browsed.exe' : input.path;
       if (exe === 'invalid.exe') { res.statusCode = 400; result = { ok: false, error: '指定的文件路径不存在' }; }
@@ -165,7 +172,14 @@ async function main() {
     await click('updateBtn');
     await waitFor("document.getElementById('updateActionText').textContent === '↻ 检查更新'");
     assert.ok(calls.some(call => call.route === '/api/update'));
-    console.log('PASS: launcher initialization, theme, target switching, launch, running lock, failure recovery, modal save/browse/reset/dismiss, polling preserves input, update');
+    await click('autoStartToggle');
+    await waitFor("document.getElementById('autoStartToggle').checked === true && !document.getElementById('autoStartToggle').disabled");
+    assert.ok(calls.some(call => call.route === '/api/config' && call.input.autoStart === true));
+    failAutoStart = true;
+    await click('autoStartToggle');
+    await waitFor("!document.getElementById('autoStartToggle').disabled");
+    assert.equal(await evaluate("document.getElementById('autoStartToggle').checked"), true);
+    console.log('PASS: launcher initialization, theme, target switching, launch, running lock, failure recovery, modal save/browse/reset/dismiss, polling preserves input, update, autostart');
   } finally {
     if (socket) { try { await socket.command('Browser.close'); } catch {} socket.close(); }
     if (browser.exitCode === null) browser.kill();
