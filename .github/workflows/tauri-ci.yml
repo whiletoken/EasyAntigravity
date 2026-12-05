@@ -15,25 +15,37 @@ on:
         default: ''
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: tauri-build-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   version:
     if: github.ref_type == 'tag' || github.event_name != 'push' || !contains(github.event.head_commit.message, '[ci-tag-only]')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.pkg.outputs.version }}
+      edition: ${{ steps.pkg.outputs.edition }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || '' }}
       - id: pkg
-        run: echo "version=$(node -e "process.stdout.write(require('./package.json').version)")" >> "$GITHUB_OUTPUT"
+        run: |
+          node -e "
+            const fs = require('fs');
+            const p = require('./package.json');
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'version=' + p.version + '\nedition=' + (p.edition || 'lite') + '\n');
+          "
 
   build:
     needs: version
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -134,3 +146,81 @@ jobs:
             src-tauri/Cargo.lock
             src-tauri/tauri.conf.json
           retention-days: 14
+
+  release:
+    needs: [version, build]
+    if: >-
+      github.event_name != 'pull_request' &&
+      github.event_name != 'workflow_call' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          node -e "
+            const fs = require('fs');
+            const ver = '${{ needs.version.outputs.version }}';
+            const edition = '${{ needs.version.outputs.edition }}' || 'lite';
+            const tag = 'v' + ver + '-' + edition;
+            const notesFile = 'docs/RELEASE-v' + ver + '.md';
+            const bodyPath = fs.existsSync(notesFile) ? notesFile : '';
+            fs.appendFileSync(
+              process.env.GITHUB_OUTPUT,
+              'version=' + ver + '\nedition=' + edition + '\ntag=' + tag + '\nbody_path=' + bodyPath + '\n'
+            );
+          "
+
+      - name: Download Windows release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: EasyAntigravity-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.edition }}-windows-x64
+          path: release-out
+
+      - name: Download macOS ARM64 release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: EasyAntigravity-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.edition }}-macos-arm64-beta
+          path: release-out
+
+      - name: Download macOS x64 release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: EasyAntigravity-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.edition }}-macos-x64-beta
+          path: release-out
+
+      - name: Verify packages and generate SHA256
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-out
+          test "$(find . -maxdepth 1 -name '*.zip' | wc -l)" -eq 3
+          for f in *.zip; do
+            echo "Verifying integrity: $f"
+            unzip -t "$f"
+            sha256sum "$f" > "${f}.sha256"
+          done
+          ls -lh
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: EasyAG ${{ steps.meta.outputs.tag }}
+          make_latest: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          generate_release_notes: ${{ steps.meta.outputs.body_path == '' }}
+          body_path: ${{ steps.meta.outputs.body_path }}
+          files: |
+            release-out/*.zip
+            release-out/*.sha256
+            update-manifest.json
